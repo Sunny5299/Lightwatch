@@ -1,0 +1,23 @@
+# Terraform sensitive files
+terraform/terraform.tfvars
+terraform/terraform.tfstate
+terraform/terraform.tfstate.backup
+terraform/.terraform/
+terraform/*.tfplan
+terraform/Sunny_Light
+
+# Environment files
+.env
+.env.*
+
+# Private keys
+*.pem
+*.key
+*.ppk
+
+# Dependencies
+node_modules/
+
+# Logs
+*.log
+*.pub

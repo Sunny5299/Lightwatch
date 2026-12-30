@@ -28,7 +28,10 @@ fi
 
 echo "Authenticating using VM Managed Identity"
 
-az login --identity --allow-no-subscriptions --output none
+az login --identity \
+    --client-id "$MANAGED_IDENTITY_CLIENT_ID" \
+    --allow-no-subscriptions \
+    --output none
 
 echo "Downloading release from Azure Blob Storage"
 

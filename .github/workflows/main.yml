@@ -155,16 +155,36 @@ jobs:
       - name: Deploy Website to Azure VM
         id: deploy
         run: |
+          echo "Starting Azure VM deployment"
+
+          echo "Storage Account: $STORAGE_ACCOUNT"
+          echo "Container: $RELEASE_CONTAINER"
+          echo "Version: $VERSION"
+
           az vm run-command invoke \
-            --resource-group "$RESOURCE_GROUP" \
-            --name "$VM_NAME" \
-            --command-id RunShellScript \
-            --scripts @scripts/deploy.sh \
-            --parameters \
-              "$STORAGE_ACCOUNT" \
-              "$RELEASE_CONTAINER" \
-              "$VERSION" \
+             --resource-group "$RESOURCE_GROUP" \
+             --name "$VM_NAME" \
+             --command-id RunShellScript \
+             --scripts @scripts/deploy.sh \
+             --parameters \
+                 "$STORAGE_ACCOUNT" \
+                 "$RELEASE_CONTAINER" \
+                 "$VERSION" \
             --output json > deployment-result.json
+
+       echo "========== DEPLOYMENT OUTPUT =========="
+
+       jq -r '.value[]?.message' deployment-result.json
+
+       echo "========== VERIFY DEPLOYMENT =========="
+
+       if jq -e 'any(.value[]?; (.message // "") | contains("DEPLOYMENT_SUCCESS"))' deployment-result.json; then
+             echo "Deployment completed successfully"
+       else
+             echo "Deployment failed. Check the output above."
+             exit 1
+       fi
+
 
           jq -e 'any(.value[]?; (.message // "") | contains("DEPLOYMENT_SUCCESS"))' \
             deployment-result.json

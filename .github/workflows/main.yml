@@ -23,6 +23,7 @@ env:
   EVIDENCE_CONTAINER: ${{ vars.EVIDENCE_CONTAINER }}
   APP_URL: ${{ vars.APP_URL }}
   VERSION: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+  AZURE_CORE_ONLY_SHOW_ERRORS: "true"
 
 jobs:
 
@@ -66,6 +67,7 @@ jobs:
         run: |
           mkdir -p reports
           set -o pipefail
+
           node --test tests/logic.test.js \
             | tee reports/unit-tests.txt
 
@@ -75,6 +77,7 @@ jobs:
         with:
           name: unit-test-reports
           path: reports/
+          overwrite: true
 
       - name: Package Website
         run: |
@@ -86,11 +89,18 @@ jobs:
 
           zip -r "../artifacts/lightwatch-${VERSION}.zip" .
 
+          cd ..
+
+          echo "Generated release artifact:"
+          ls -lah artifacts/
+
       - name: Upload Release Artifact
         uses: actions/upload-artifact@v4
         with:
           name: lightwatch-release
           path: artifacts/
+          overwrite: true
+          if-no-files-found: error
 
   # ==========================
   # CONTINUOUS DEPLOYMENT
@@ -125,13 +135,41 @@ jobs:
           name: lightwatch-release
           path: artifacts/
 
+      # Resolve actual ZIP filename
+      - name: Verify Release Artifact
+        shell: bash
+        run: |
+          echo "Available artifacts:"
+          ls -lah artifacts/
+
+          shopt -s nullglob
+          FILES=(artifacts/lightwatch-*.zip)
+
+          if [ "${#FILES[@]}" -ne 1 ]; then
+            echo "Expected exactly one ZIP artifact"
+            exit 1
+          fi
+
+          ZIP_FILE="${FILES[0]}"
+
+          VERSION=$(basename "$ZIP_FILE" .zip)
+          VERSION="${VERSION#lightwatch-}"
+
+          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+          echo "Artifact: $ZIP_FILE"
+          echo "Version: $VERSION"
+
       - name: Download Test Reports
         uses: actions/download-artifact@v4
         with:
           name: unit-test-reports
           path: reports/
 
+      # Azure Authentication
       - name: Azure Login Using OIDC
+        id: azure_login
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -142,19 +180,64 @@ jobs:
         run: |
           az account show --output table
 
+      # Upload ZIP to Blob Storage
       - name: Upload Release to Azure Blob
         run: |
-          az storage blob upload \
+          test -f "$ZIP_FILE"
+
+          echo "Uploading: $ZIP_FILE"
+
+          BLOB_NAME="lightwatch-${VERSION}.zip"
+
+          EXISTS=$(az storage blob exists \
             --account-name "$STORAGE_ACCOUNT" \
             --container-name "$RELEASE_CONTAINER" \
-            --name "lightwatch-${VERSION}.zip" \
-            --file "artifacts/lightwatch-${VERSION}.zip" \
+            --name "$BLOB_NAME" \
             --auth-mode login \
-            --overwrite false
+            --query exists \
+            --output tsv)
 
+          if [ "$EXISTS" = "true" ]; then
+
+            echo "Release already exists. Verifying contents."
+
+            TEMP_FILE=$(mktemp)
+            trap 'rm -f "$TEMP_FILE"' EXIT
+
+            az storage blob download \
+              --account-name "$STORAGE_ACCOUNT" \
+              --container-name "$RELEASE_CONTAINER" \
+              --name "$BLOB_NAME" \
+              --file "$TEMP_FILE" \
+              --auth-mode login \
+              --output none
+
+            cmp "$ZIP_FILE" "$TEMP_FILE"
+
+            echo "Existing release matches local artifact."
+
+          else
+
+            az storage blob upload \
+              --account-name "$STORAGE_ACCOUNT" \
+              --container-name "$RELEASE_CONTAINER" \
+              --name "$BLOB_NAME" \
+              --file "$ZIP_FILE" \
+              --auth-mode login \
+              --overwrite false
+
+          fi
+
+      # Deploy Website
       - name: Deploy Website to Azure VM
         id: deploy
         run: |
+          echo "Starting Azure VM deployment"
+
+          echo "Storage Account: $STORAGE_ACCOUNT"
+          echo "Container: $RELEASE_CONTAINER"
+          echo "Version: $VERSION"
+
           az vm run-command invoke \
             --resource-group "$RESOURCE_GROUP" \
             --name "$VM_NAME" \
@@ -166,13 +249,30 @@ jobs:
               "$VERSION" \
             --output json > deployment-result.json
 
-          jq -e 'any(.value[]?; (.message // "") | contains("DEPLOYMENT_SUCCESS"))' \
-            deployment-result.json
+          echo "========== DEPLOYMENT OUTPUT =========="
 
+          jq -r '.value[]?.message' deployment-result.json
+
+          echo "========== VERIFY DEPLOYMENT =========="
+
+          if jq -e 'any(.value[]?; (.message // "") | contains("DEPLOYMENT_SUCCESS"))' deployment-result.json; then
+
+            echo "Deployment completed successfully"
+
+          else
+
+            echo "Deployment failed. Check the output above."
+            exit 1
+
+          fi
+
+      # Verify Live Website
       - name: HTTP Smoke Testing
         id: smoke
         run: |
           BASE_URL="${APP_URL%/}"
+
+          echo "Testing website: $BASE_URL"
 
           curl --fail --silent --show-error \
             --retry 5 --retry-delay 5 \
@@ -180,26 +280,38 @@ jobs:
             "$BASE_URL/index.html" \
             --output /dev/null
 
+          echo "Index page test passed"
+
           curl --fail --silent --show-error \
             --max-time 30 \
             "$BASE_URL/health.json" | jq -e .
+
+          echo "Health endpoint test passed"
 
           curl --fail --silent --show-error \
             --max-time 30 \
             "$BASE_URL/version.json" | jq -e .
 
+          echo "Version endpoint test passed"
+
           DEPLOYED_VERSION=$(curl --fail --silent \
             --show-error --max-time 30 \
             "$BASE_URL/release-id.txt")
+
+          echo "Expected version: $VERSION"
+          echo "Deployed version: $DEPLOYED_VERSION"
 
           test "$DEPLOYED_VERSION" = "$VERSION"
 
           echo "All smoke tests passed"
 
+      # Rollback
       - name: Rollback on Failure
         id: rollback
-        if: failure() && steps.deploy.outcome != 'skipped' && steps.deploy.outcome != ''
+        if: failure() && (steps.deploy.outcome == 'failure' || steps.smoke.outcome == 'failure')
         run: |
+          echo "Starting rollback"
+
           az vm run-command invoke \
             --resource-group "$RESOURCE_GROUP" \
             --name "$VM_NAME" \
@@ -208,9 +320,14 @@ jobs:
             --parameters "$VERSION" \
             --output json > rollback-result.json
 
+          echo "========== ROLLBACK OUTPUT =========="
+
+          jq -r '.value[]?.message' rollback-result.json
+
           jq -e 'any(.value[]?; (.message // "") | contains("ROLLBACK_SUCCESS"))' \
             rollback-result.json
 
+      # Generate Evidence
       - name: Generate Deployment Evidence
         if: always()
         env:
@@ -244,16 +361,16 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: deployment-evidence
+          name: deployment-evidence-${{ github.run_attempt }}
           path: evidence/
 
       - name: Upload Evidence to Azure Blob
-        if: always()
+        if: always() && steps.azure_login.outcome == 'success'
         run: |
           az storage blob upload-batch \
             --account-name "$STORAGE_ACCOUNT" \
             --destination "$EVIDENCE_CONTAINER" \
-            --destination-path "$VERSION" \
+            --destination-path "$VERSION/attempt-${GITHUB_RUN_ATTEMPT}" \
             --source evidence/ \
             --auth-mode login \
             --overwrite false
@@ -268,5 +385,5 @@ jobs:
           echo "Status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Azure Logout
-        if: always()
+        if: always() && steps.azure_login.outcome == 'success'
         run: az logout

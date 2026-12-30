@@ -115,7 +115,7 @@ jobs:
       group: lightwatch-production
       cancel-in-progress: false
 
-    steps:
+   steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 

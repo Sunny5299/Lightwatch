@@ -24,6 +24,7 @@ env:
   APP_URL: ${{ vars.APP_URL }}
   VERSION: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
   AZURE_CORE_ONLY_SHOW_ERRORS: "true"
+  MANAGED_IDENTITY_CLIENT_ID: ${{ secrets.MANAGED_IDENTITY_CLIENT_ID }}
 
 jobs:
 

@@ -247,6 +247,7 @@ jobs:
               "$STORAGE_ACCOUNT" \
               "$RELEASE_CONTAINER" \
               "$VERSION" \
+              "$MANAGED_IDENTITY_CLIENT_ID" \
             --output json > deployment-result.json
 
           echo "========== DEPLOYMENT OUTPUT =========="

@@ -272,40 +272,28 @@ jobs:
       - name: HTTP Smoke Testing
         id: smoke
         run: |
-          BASE_URL="${APP_URL%/}"
+          echo "Starting private HTTP smoke testing"
 
-          echo "Testing website: $BASE_URL"
+          az vm run-command invoke \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$VM_NAME" \
+            --command-id RunShellScript \
+            --scripts @scripts/smoke-test.sh \
+            --parameters "$VERSION" \
+            --output json > smoke-result.json
 
-          curl --fail --silent --show-error \
-            --retry 5 --retry-delay 5 \
-            --max-time 30 \
-            "$BASE_URL/index.html" \
-            --output /dev/null
+          echo "========== SMOKE TEST OUTPUT =========="
 
-          echo "Index page test passed"
+          jq -r '.value[]?.message' smoke-result.json
 
-          curl --fail --silent --show-error \
-            --max-time 30 \
-            "$BASE_URL/health.json" | jq -e .
+          echo "========== VERIFY SMOKE TEST =========="
 
-          echo "Health endpoint test passed"
-
-          curl --fail --silent --show-error \
-            --max-time 30 \
-            "$BASE_URL/version.json" | jq -e .
-
-          echo "Version endpoint test passed"
-
-          DEPLOYED_VERSION=$(curl --fail --silent \
-            --show-error --max-time 30 \
-            "$BASE_URL/release-id.txt")
-
-          echo "Expected version: $VERSION"
-          echo "Deployed version: $DEPLOYED_VERSION"
-
-          test "$DEPLOYED_VERSION" = "$VERSION"
-
-          echo "All smoke tests passed"
+          if jq -e 'any(.value[]?; (.message // "") | contains("SMOKE_TEST_SUCCESS"))' smoke-result.json; then
+            echo "HTTP smoke testing completed successfully"
+          else
+            echo "HTTP smoke testing failed"
+            exit 1
+          fi
 
       # Rollback
       - name: Rollback on Failure

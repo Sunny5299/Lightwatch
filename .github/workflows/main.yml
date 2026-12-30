@@ -1,0 +1,272 @@
+name: LightWatch Azure CI-CD
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+  VM_NAME: ${{ vars.AZURE_VM_NAME }}
+  STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+  RELEASE_CONTAINER: ${{ vars.RELEASE_CONTAINER }}
+  EVIDENCE_CONTAINER: ${{ vars.EVIDENCE_CONTAINER }}
+  APP_URL: ${{ vars.APP_URL }}
+  VERSION: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+
+  # ==========================
+  # CONTINUOUS INTEGRATION
+  # ==========================
+
+  ci:
+    name: Validate and Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate Required Files
+        run: |
+          test -f site/index.html
+          test -f site/styles.css
+          test -f site/app.js
+          test -f site/logic.js
+          test -f site/health.json
+          test -f site/version.json
+
+      - name: Validate JavaScript Syntax
+        run: |
+          find site tests -name "*.js" -print0 |
+          xargs -0 -r -n 1 node --check
+
+      - name: Validate JSON Files
+        run: |
+          python3 -m json.tool site/health.json > /dev/null
+          python3 -m json.tool site/version.json > /dev/null
+
+      - name: Run Unit Tests
+        run: |
+          mkdir -p reports
+          set -o pipefail
+          node --test tests/logic.test.js \
+            | tee reports/unit-tests.txt
+
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: reports/
+
+      - name: Package Website
+        run: |
+          mkdir -p artifacts
+
+          printf '%s\n' "$VERSION" > site/release-id.txt
+
+          cd site
+
+          zip -r "../artifacts/lightwatch-${VERSION}.zip" .
+
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightwatch-release
+          path: artifacts/
+
+  # ==========================
+  # CONTINUOUS DEPLOYMENT
+  # ==========================
+
+  cd:
+    name: Deploy to Azure VM
+
+    needs: ci
+
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+      id-token: write
+
+    concurrency:
+      group: lightwatch-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Release Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lightwatch-release
+          path: artifacts/
+
+      - name: Download Test Reports
+        uses: actions/download-artifact@v4
+        with:
+          name: unit-test-reports
+          path: reports/
+
+      - name: Azure Login Using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verify Azure Login
+        run: |
+          az account show --output table
+
+      - name: Upload Release to Azure Blob
+        run: |
+          az storage blob upload \
+            --account-name "$STORAGE_ACCOUNT" \
+            --container-name "$RELEASE_CONTAINER" \
+            --name "lightwatch-${VERSION}.zip" \
+            --file "artifacts/lightwatch-${VERSION}.zip" \
+            --auth-mode login \
+            --overwrite false
+
+      - name: Deploy Website to Azure VM
+        id: deploy
+        run: |
+          az vm run-command invoke \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$VM_NAME" \
+            --command-id RunShellScript \
+            --scripts @scripts/deploy.sh \
+            --parameters \
+              "$STORAGE_ACCOUNT" \
+              "$RELEASE_CONTAINER" \
+              "$VERSION" \
+            --output json > deployment-result.json
+
+          jq -e 'any(.value[]?; (.message // "") | contains("DEPLOYMENT_SUCCESS"))' \
+            deployment-result.json
+
+      - name: HTTP Smoke Testing
+        id: smoke
+        run: |
+          BASE_URL="${APP_URL%/}"
+
+          curl --fail --silent --show-error \
+            --retry 5 --retry-delay 5 \
+            --max-time 30 \
+            "$BASE_URL/index.html" \
+            --output /dev/null
+
+          curl --fail --silent --show-error \
+            --max-time 30 \
+            "$BASE_URL/health.json" | jq -e .
+
+          curl --fail --silent --show-error \
+            --max-time 30 \
+            "$BASE_URL/version.json" | jq -e .
+
+          DEPLOYED_VERSION=$(curl --fail --silent \
+            --show-error --max-time 30 \
+            "$BASE_URL/release-id.txt")
+
+          test "$DEPLOYED_VERSION" = "$VERSION"
+
+          echo "All smoke tests passed"
+
+      - name: Rollback on Failure
+        id: rollback
+        if: failure() && steps.deploy.outcome != 'skipped' && steps.deploy.outcome != ''
+        run: |
+          az vm run-command invoke \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$VM_NAME" \
+            --command-id RunShellScript \
+            --scripts @scripts/rollback.sh \
+            --parameters "$VERSION" \
+            --output json > rollback-result.json
+
+          jq -e 'any(.value[]?; (.message // "") | contains("ROLLBACK_SUCCESS"))' \
+            rollback-result.json
+
+      - name: Generate Deployment Evidence
+        if: always()
+        env:
+          DEPLOY_STATUS: ${{ steps.deploy.outcome }}
+          SMOKE_STATUS: ${{ steps.smoke.outcome }}
+          ROLLBACK_STATUS: ${{ steps.rollback.outcome }}
+        run: |
+          mkdir -p evidence
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg commit "$GITHUB_SHA" \
+            --arg time "$(date -u +%FT%TZ)" \
+            --arg deployment "$DEPLOY_STATUS" \
+            --arg smoke "$SMOKE_STATUS" \
+            --arg rollback "$ROLLBACK_STATUS" \
+            '{
+              version: $version,
+              commit: $commit,
+              time: $time,
+              deployment: $deployment,
+              smoke_test: $smoke,
+              rollback: $rollback
+            }' > evidence/deployment.json
+
+          if [ -f reports/unit-tests.txt ]; then
+            cp reports/unit-tests.txt evidence/
+          fi
+
+      - name: Upload Evidence to GitHub
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-evidence
+          path: evidence/
+
+      - name: Upload Evidence to Azure Blob
+        if: always()
+        run: |
+          az storage blob upload-batch \
+            --account-name "$STORAGE_ACCOUNT" \
+            --destination "$EVIDENCE_CONTAINER" \
+            --destination-path "$VERSION" \
+            --source evidence/ \
+            --auth-mode login \
+            --overwrite false
+
+      - name: Deployment Summary
+        if: always()
+        run: |
+          echo "## LightWatch Deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "Version: $VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Website: $APP_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Azure Logout
+        if: always()
+        run: az logout

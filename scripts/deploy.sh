@@ -5,6 +5,7 @@ set -euo pipefail
 STORAGE_ACCOUNT="${1:?Storage account required}"
 CONTAINER="${2:?Container required}"
 VERSION="${3:?Version required}"
+MANAGED_IDENTITY_CLIENT_ID="${4:?Managed identity client ID required}"
 
 APP_DIR="/var/www/lightwatch"
 RELEASE_DIR="$APP_DIR/releases/$VERSION"

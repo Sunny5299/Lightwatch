@@ -1,0 +1,268 @@
+
+---
+- name: Install and configure LightWatch infrastructure
+  hosts: azure_vm
+  become: true
+
+  vars:
+    app_dir: /var/www/lightwatch
+
+  tasks:
+
+    # 1. Update packages
+
+    - name: Update APT package cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    # 2. Install dependencies
+
+    - name: Install required software
+      ansible.builtin.apt:
+        name:
+          - nginx
+          - git
+          - curl
+          - wget
+          - unzip
+          - zip
+          - jq
+          - rsync
+          - python3
+          - python3-pip
+          - ca-certificates
+          - apt-transport-https
+          - gnupg
+          - prometheus
+          - prometheus-node-exporter
+        state: present
+
+    # 3. Create keyring directory
+
+    - name: Create APT keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    # 4. Install Azure CLI
+
+    - name: Download Microsoft signing key
+      ansible.builtin.get_url:
+        url: https://packages.microsoft.com/keys/microsoft.asc
+        dest: /etc/apt/keyrings/microsoft.asc
+        mode: "0644"
+
+    - name: Add Azure CLI repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/repos/azure-cli/ {{ ansible_distribution_release }} main"
+        filename: azure-cli
+        state: present
+
+    - name: Install Azure CLI
+      ansible.builtin.apt:
+        name: azure-cli
+        state: present
+        update_cache: true
+
+    # 5. Install Grafana
+
+    - name: Download Grafana signing key
+      ansible.builtin.get_url:
+        url: https://apt.grafana.com/gpg.key
+        dest: /etc/apt/keyrings/grafana.asc
+        mode: "0644"
+
+    - name: Add Grafana repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/grafana.asc] https://apt.grafana.com stable main"
+        filename: grafana
+        state: present
+
+    - name: Install Grafana
+      ansible.builtin.apt:
+        name: grafana
+        state: present
+        update_cache: true
+
+    # 6. Create application directories
+
+    - name: Create LightWatch directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ app_dir }}"
+        - "{{ app_dir }}/releases"
+        - "{{ app_dir }}/shared"
+
+    # 7. Configure Nginx
+
+    - name: Configure LightWatch Nginx website
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/lightwatch
+        mode: "0644"
+        content: |
+          server {
+              listen 127.0.0.1:80;
+              server_name localhost;
+
+              root {{ app_dir }}/current;
+              index index.html;
+
+              location / {
+                  try_files $uri $uri/ =404;
+              }
+          }
+      notify: Restart Nginx
+
+    - name: Enable LightWatch website
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/lightwatch
+        dest: /etc/nginx/sites-enabled/lightwatch
+        state: link
+      notify: Restart Nginx
+
+    - name: Remove default Nginx website
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Restart Nginx
+
+    - name: Validate Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    # 8. Configure Node Exporter
+
+    - name: Configure Node Exporter private port
+      ansible.builtin.lineinfile:
+        path: /etc/default/prometheus-node-exporter
+        regexp: '^ARGS='
+        line: 'ARGS="--web.listen-address=127.0.0.1:9100"'
+      notify: Restart Node Exporter
+
+    # 9. Configure Prometheus
+
+    - name: Configure Prometheus private port
+      ansible.builtin.lineinfile:
+        path: /etc/default/prometheus
+        regexp: '^ARGS='
+        line: 'ARGS="--web.listen-address=127.0.0.1:9090"'
+      notify: Restart Prometheus
+
+    - name: Configure Prometheus scrape targets
+      ansible.builtin.copy:
+        dest: /etc/prometheus/prometheus.yml
+        mode: "0644"
+        content: |
+          global:
+            scrape_interval: 15s
+
+          scrape_configs:
+
+            - job_name: prometheus
+              static_configs:
+                - targets:
+                    - '127.0.0.1:9090'
+
+            - job_name: node_exporter
+              static_configs:
+                - targets:
+                    - '127.0.0.1:9100'
+      notify: Restart Prometheus
+
+    - name: Validate Prometheus configuration
+      ansible.builtin.command: >
+        promtool check config
+        /etc/prometheus/prometheus.yml
+      changed_when: false
+
+    # 10. Configure Grafana
+
+    - name: Configure Grafana private address
+      ansible.builtin.lineinfile:
+        path: /etc/grafana/grafana.ini
+        regexp: '^\s*;?\s*http_addr\s*='
+        line: "http_addr = 127.0.0.1"
+        insertafter: '^\[server\]'
+      notify: Restart Grafana
+
+    - name: Configure Grafana Prometheus data source
+      ansible.builtin.copy:
+        dest: /etc/grafana/provisioning/datasources/prometheus.yml
+        mode: "0644"
+        content: |
+          apiVersion: 1
+
+          datasources:
+            - name: Prometheus
+              type: prometheus
+              access: proxy
+              url: http://127.0.0.1:9090
+              isDefault: true
+              editable: false
+      notify: Restart Grafana
+
+    # 11. Start all services
+
+    - name: Enable and start required services
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - nginx
+        - prometheus
+        - prometheus-node-exporter
+        - grafana-server
+
+    - name: Apply pending service restarts
+      ansible.builtin.meta: flush_handlers
+
+    # 12. Verify monitoring services
+
+    - name: Verify Grafana health
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/health
+        status_code: 200
+      register: grafana_health
+      retries: 10
+      delay: 5
+      until: grafana_health.status | default(0) == 200
+
+    - name: Verify Prometheus health
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/-/healthy
+        status_code: 200
+
+    - name: Verify Node Exporter
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9100/metrics
+        status_code: 200
+
+  handlers:
+
+    - name: Restart Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: restarted
+
+    - name: Restart Prometheus
+      ansible.builtin.systemd:
+        name: prometheus
+        state: restarted
+
+    - name: Restart Node Exporter
+      ansible.builtin.systemd:
+        name: prometheus-node-exporter
+        state: restarted
+
+    - name: Restart Grafana
+      ansible.builtin.systemd:
+        name: grafana-server
+        state: restarted

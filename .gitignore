@@ -22,6 +22,7 @@ terraform/Sunny_Light
 # Ansible
 *.retry
 ansible/inventory.local.ini
+ansible/inventory.ini
 
 # Dependencies
 node_modules/

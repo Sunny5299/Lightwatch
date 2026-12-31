@@ -15,9 +15,22 @@ terraform/Sunny_Light
 *.key
 *.ppk
 
+# Editor temporary files
+*.swp
+*.swo
+
+# Ansible
+*.retry
+ansible/inventory.local.ini
+ansible/inventory.ini
+
 # Dependencies
 node_modules/
 
 # Logs
 *.log
 *.pub
+
+
+# Environment variables
+.env
